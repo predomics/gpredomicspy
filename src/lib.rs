@@ -229,6 +229,11 @@ impl Param {
                     PyValueError::new_err(format!("Invalid multiclass_strategy: {}", e))
                 })?
             }
+            "multiclass_sharing" => {
+                self.inner.multiclass.sharing = serde_yaml::from_str(value).map_err(|e| {
+                    PyValueError::new_err(format!("Invalid multiclass_sharing: {}", e))
+                })?
+            }
             "multiclass_aggregation" => {
                 self.inner.multiclass.aggregation = serde_yaml::from_str(value).map_err(|e| {
                     PyValueError::new_err(format!("Invalid multiclass_aggregation: {}", e))
@@ -925,6 +930,53 @@ impl MulticlassExperiment {
     /// Aggregation rule: "vote", "vote_tie_break" or "maximization".
     fn aggregation(&self) -> String {
         format!("{:?}", self.inner.model.aggregation)
+    }
+
+    /// Variable-sharing regime: "unconstrained", "semi_constrained" or "fully_constrained".
+    fn sharing(&self) -> String {
+        format!("{:?}", self.inner.model.sharing)
+    }
+
+    /// Feature indices every sub-model was made to use (empty when unconstrained).
+    fn core_features(&self) -> Vec<usize> {
+        self.inner.model.core_features.clone()
+    }
+
+    /// Cross-validation of the whole procedure (general.cv), or None.
+    ///
+    /// Returns:
+    ///     dict with folds (list of dicts: train and valid metrics, k, features: the
+    ///     distinct feature indices of the fold's model) and accuracy,
+    ///     balanced_accuracy, macro_f1 (on the left-out samples) and train_accuracy,
+    ///     each a dict with mean and sd over the folds.
+    fn cv<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let cv = match &self.inner.cv {
+            Some(cv) => cv,
+            None => return Ok(None),
+        };
+        let dict = PyDict::new_bound(py);
+        let mut folds = Vec::with_capacity(cv.folds.len());
+        for fold in &cv.folds {
+            let entry = PyDict::new_bound(py);
+            entry.set_item("train", multiclass_metrics_dict(py, &fold.train_metrics)?)?;
+            entry.set_item("valid", multiclass_metrics_dict(py, &fold.valid_metrics)?)?;
+            entry.set_item("k", fold.model.k())?;
+            entry.set_item("features", fold.model.features())?;
+            folds.push(entry);
+        }
+        dict.set_item("folds", folds)?;
+        for (name, stat) in [
+            ("accuracy", cv.accuracy),
+            ("balanced_accuracy", cv.balanced_accuracy),
+            ("macro_f1", cv.macro_f1),
+            ("train_accuracy", cv.train_accuracy),
+        ] {
+            let entry = PyDict::new_bound(py);
+            entry.set_item("mean", stat.mean)?;
+            entry.set_item("sd", stat.sd)?;
+            dict.set_item(name, entry)?;
+        }
+        Ok(Some(dict))
     }
 
     /// Metrics on the training data.

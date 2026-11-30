@@ -62,8 +62,9 @@ for sub in exp.submodels():
 predicted = exp.predict_test()                  # class codes, in the order of exp.classes()
 ```
 
-The label file holds one class name per sample. Cross-validation (`general.cv`) is not
-available for multiclass yet: use a test set or `data.holdout_ratio`.
+The label file holds one class name per sample. With `general.cv`, the whole procedure is
+cross-validated (`exp.cv()`); `multiclass_sharing` (`unconstrained`, `semi_constrained`,
+`fully_constrained`) sets how far the sub-models must use the same variables.
 
 ## Development Status
 

@@ -92,14 +92,44 @@ def test_fit_refuses_a_multiclass_task_and_fit_multiclass_a_binary_one(config):
         fit_multiclass(Param())
 
 
-def test_multiclass_with_cv_is_refused(config):
+def test_cross_validation(config):
     from gpredomicspy import Param, fit_multiclass
 
     p = Param()
     p.load(str(config))
+    assert fit_multiclass(p).cv() is None
+
     p.set_bool("cv", True)
-    with pytest.raises(ValueError, match="cv"):
-        fit_multiclass(p)
+    p.set("outer_folds", 4)
+    cv = fit_multiclass(p).cv()
+    assert len(cv["folds"]) == 4
+    assert sum(f["valid"]["n"] for f in cv["folds"]) == 60
+    for fold in cv["folds"]:
+        assert fold["train"]["n"] + fold["valid"]["n"] == 60
+        assert fold["k"] == len(fold["features"]) > 0
+    mean = sum(f["valid"]["accuracy"] for f in cv["folds"]) / 4
+    assert cv["accuracy"]["mean"] == pytest.approx(mean)
+    assert cv["accuracy"]["sd"] >= 0 and cv["train_accuracy"]["mean"] == 1.0
+
+
+def test_sharing_regimes(config):
+    from gpredomicspy import Param, fit_multiclass
+
+    p = Param()
+    p.load(str(config))
+    free = fit_multiclass(p)
+    assert free.sharing() == "unconstrained" and free.core_features() == []
+    union = sorted({f for sub in free.submodels() for f in sub["individual"].get_features()})
+
+    p.set_string("multiclass_sharing", "fully_constrained")
+    full = fit_multiclass(p)
+    assert full.sharing() == "fully_constrained"
+    assert full.core_features() == union
+    for sub in full.submodels():
+        assert sorted(sub["individual"].get_features()) == union
+
+    with pytest.raises(ValueError):
+        p.set_string("multiclass_sharing", "partly")
 
 
 @pytest.mark.parametrize("strategy,n_submodels", [("ovo", 3), ("ova", 3)])
