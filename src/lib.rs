@@ -912,6 +912,11 @@ impl MulticlassExperiment {
         self.inner.model.classes.clone()
     }
 
+    /// Class frequencies in the training data, in class order (used to settle ties).
+    fn class_priors(&self) -> Vec<f64> {
+        self.inner.model.class_priors.clone()
+    }
+
     /// Decomposition used: "ovo" or "ova".
     fn strategy(&self) -> String {
         format!("{:?}", self.inner.model.strategy)
@@ -951,7 +956,9 @@ impl MulticlassExperiment {
     /// Returns:
     ///     list of dicts with keys: positive and negative (class codes; negative is
     ///     None for one-vs-all, meaning "any other class"), positive_label,
-    ///     negative_label, margin_sd and individual (the binary model).
+    ///     negative_label, margin_sd, individual (the binary model) and, for a
+    ///     z-score model, feature_means and feature_stds: the training statistics of
+    ///     its features (feature index -> value), needed to score new samples.
     fn submodels<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
         let classes = &self.inner.model.classes;
         let mut out = Vec::with_capacity(self.inner.model.submodels.len());
@@ -965,6 +972,15 @@ impl MulticlassExperiment {
                 sub.negative.and_then(|c| classes.get(c).cloned()),
             )?;
             dict.set_item("margin_sd", sub.margin_sd)?;
+            let used = |stats: &HashMap<usize, f64>| -> BTreeMap<usize, f64> {
+                sub.individual
+                    .features
+                    .keys()
+                    .filter_map(|f| stats.get(f).map(|v| (*f, *v)))
+                    .collect()
+            };
+            dict.set_item("feature_means", used(&sub.feature_means))?;
+            dict.set_item("feature_stds", used(&sub.feature_stds))?;
             dict.set_item(
                 "individual",
                 Py::new(

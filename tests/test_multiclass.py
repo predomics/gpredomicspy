@@ -112,6 +112,7 @@ def test_fit_multiclass_separates_three_marked_classes(config, strategy, n_submo
     exp = fit_multiclass(p)
 
     assert exp.classes() == CLASSES
+    assert exp.class_priors() == pytest.approx([1 / 3] * 3)
     assert exp.strategy() == strategy
     assert exp.aggregation() == "vote_tie_break"
     assert exp.submodel_count() == n_submodels
@@ -172,3 +173,21 @@ def test_save_and_load_round_trip(config, tmp_path):
     assert again.test_metrics() == exp.test_metrics()
     with pytest.raises(ValueError):
         MulticlassExperiment.load(str(tmp_path / "missing.json"))
+
+
+def test_zscore_submodels_carry_their_training_statistics(config):
+    from gpredomicspy import Param, fit_multiclass
+
+    p = Param()
+    p.load(str(config))
+    p.set_string("data_type", "zscore")
+    exp = fit_multiclass(p)
+    for sub in exp.submodels():
+        features = set(sub["individual"].get_features())
+        assert sub["individual"].get_metrics()["data_type"] == "zscore"
+        assert set(sub["feature_means"]) == features == set(sub["feature_stds"])
+        assert all(sd > 0 for sd in sub["feature_stds"].values())
+
+    p.set_string("data_type", "raw")
+    for sub in fit_multiclass(p).submodels():
+        assert sub["feature_means"] == {} and sub["feature_stds"] == {}
