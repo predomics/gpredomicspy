@@ -42,6 +42,29 @@ print(f"AUC: {metrics['auc']:.4f}")
 print(f"Features: {best.get_features()}")
 ```
 
+## Multiclass
+
+With `general.task: multiclass` the K-class problem is split into binary problems
+(one-vs-one or one-vs-all) and the best model of each is combined into one classifier.
+
+```python
+from gpredomicspy import Param, fit_multiclass
+
+param = Param()
+param.load("param.yaml")                        # general.task: multiclass, data.classes: [...]
+param.set_string("multiclass_strategy", "ovo")  # or "ova"
+param.set_string("multiclass_aggregation", "vote_tie_break")  # or "vote", "maximization"
+
+exp = fit_multiclass(param)
+print(exp.classes(), exp.test_metrics()["macro_f1"])
+for sub in exp.submodels():
+    print(sub["positive_label"], "vs", sub["negative_label"] or "rest", sub["individual"])
+predicted = exp.predict_test()                  # class codes, in the order of exp.classes()
+```
+
+The label file holds one class name per sample. Cross-validation (`general.cv`) is not
+available for multiclass yet: use a test set or `data.holdout_ratio`.
+
 ## Development Status
 
 This package is in early development (Phase 1: Core Bindings).

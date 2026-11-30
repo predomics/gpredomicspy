@@ -10,6 +10,9 @@ use flexi_logger::{Logger, WriteMode};
 use gpredomics::data::Data as GData;
 use gpredomics::experiment::{Experiment as GExperiment, ExperimentMetadata};
 use gpredomics::individual::Individual as GIndividual;
+use gpredomics::multiclass::{
+    MulticlassExperiment as GMulticlassExperiment, MulticlassMetrics as GMulticlassMetrics,
+};
 use gpredomics::param::Param as GParam;
 use gpredomics::population::Population as GPopulation;
 
@@ -214,6 +217,22 @@ impl Param {
             "voting_method" => {
                 self.inner.voting.method = serde_yaml::from_str(value)
                     .map_err(|e| PyValueError::new_err(format!("Invalid voting_method: {}", e)))?
+            }
+            "task" => {
+                self.inner.general.task = Some(
+                    serde_yaml::from_str(value)
+                        .map_err(|e| PyValueError::new_err(format!("Invalid task: {}", e)))?,
+                )
+            }
+            "multiclass_strategy" => {
+                self.inner.multiclass.strategy = serde_yaml::from_str(value).map_err(|e| {
+                    PyValueError::new_err(format!("Invalid multiclass_strategy: {}", e))
+                })?
+            }
+            "multiclass_aggregation" => {
+                self.inner.multiclass.aggregation = serde_yaml::from_str(value).map_err(|e| {
+                    PyValueError::new_err(format!("Invalid multiclass_aggregation: {}", e))
+                })?
             }
             "mcmc_method" => self.inner.mcmc.method = value.to_string(),
             "beam_method" => {
@@ -853,6 +872,218 @@ impl Experiment {
 }
 
 // ---------------------------------------------------------------------------
+// Multiclass experiment wrapper
+// ---------------------------------------------------------------------------
+
+fn multiclass_metrics_dict<'py>(
+    py: Python<'py>,
+    metrics: &GMulticlassMetrics,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new_bound(py);
+    dict.set_item("accuracy", metrics.accuracy)?;
+    dict.set_item("balanced_accuracy", metrics.balanced_accuracy)?;
+    dict.set_item("macro_precision", metrics.macro_precision)?;
+    dict.set_item("macro_recall", metrics.macro_recall)?;
+    dict.set_item("macro_f1", metrics.macro_f1)?;
+    dict.set_item("recall", metrics.recall.clone())?;
+    dict.set_item("precision", metrics.precision.clone())?;
+    dict.set_item("confusion", metrics.confusion.clone())?;
+    dict.set_item("mean_submodel_auc", metrics.mean_submodel_auc)?;
+    dict.set_item("submodel_auc", metrics.submodel_auc.clone())?;
+    dict.set_item("submodel_accuracy", metrics.submodel_accuracy.clone())?;
+    dict.set_item("n", metrics.n)?;
+    Ok(dict)
+}
+
+/// Result of a multiclass run: one binary sub-model per sub-problem and the rule
+/// that combines them into a class.
+///
+/// Classes are coded 0..K-1 in the order of ``classes()``; -1 marks a sample
+/// whose class is unknown.
+#[pyclass]
+struct MulticlassExperiment {
+    inner: GMulticlassExperiment,
+}
+
+#[pymethods]
+impl MulticlassExperiment {
+    /// Class names, in code order.
+    fn classes(&self) -> Vec<String> {
+        self.inner.model.classes.clone()
+    }
+
+    /// Decomposition used: "ovo" or "ova".
+    fn strategy(&self) -> String {
+        format!("{:?}", self.inner.model.strategy)
+    }
+
+    /// Aggregation rule: "vote", "vote_tie_break" or "maximization".
+    fn aggregation(&self) -> String {
+        format!("{:?}", self.inner.model.aggregation)
+    }
+
+    /// Metrics on the training data.
+    ///
+    /// Returns:
+    ///     dict with accuracy, balanced_accuracy, macro_precision, macro_recall,
+    ///     macro_f1, recall and precision (per class), confusion
+    ///     (confusion[true][predicted]), mean_submodel_auc, submodel_auc,
+    ///     submodel_accuracy and n (labelled samples).
+    fn train_metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        multiclass_metrics_dict(py, &self.inner.train_metrics)
+    }
+
+    /// Metrics on the test data, or None when there is no test data.
+    fn test_metrics<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        match &self.inner.test_metrics {
+            Some(metrics) => Ok(Some(multiclass_metrics_dict(py, metrics)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Number of binary sub-models.
+    fn submodel_count(&self) -> usize {
+        self.inner.model.submodels.len()
+    }
+
+    /// The binary sub-models.
+    ///
+    /// Returns:
+    ///     list of dicts with keys: positive and negative (class codes; negative is
+    ///     None for one-vs-all, meaning "any other class"), positive_label,
+    ///     negative_label, margin_sd and individual (the binary model).
+    fn submodels<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        let classes = &self.inner.model.classes;
+        let mut out = Vec::with_capacity(self.inner.model.submodels.len());
+        for sub in &self.inner.model.submodels {
+            let dict = PyDict::new_bound(py);
+            dict.set_item("positive", sub.positive)?;
+            dict.set_item("negative", sub.negative)?;
+            dict.set_item("positive_label", classes.get(sub.positive).cloned())?;
+            dict.set_item(
+                "negative_label",
+                sub.negative.and_then(|c| classes.get(c).cloned()),
+            )?;
+            dict.set_item("margin_sd", sub.margin_sd)?;
+            dict.set_item(
+                "individual",
+                Py::new(
+                    py,
+                    Individual {
+                        inner: sub.individual.clone(),
+                    },
+                )?,
+            )?;
+            out.push(dict);
+        }
+        Ok(out)
+    }
+
+    /// The binary experiment run for one sub-model (its populations, its data view).
+    ///
+    /// Args:
+    ///     index: Sub-model index (same order as submodels()).
+    fn sub_experiment(&self, index: usize) -> PyResult<Experiment> {
+        self.inner
+            .sub_experiments
+            .get(index)
+            .map(|e| Experiment { inner: e.clone() })
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "Sub-experiment index {} out of range (0..{})",
+                    index,
+                    self.inner.sub_experiments.len()
+                ))
+            })
+    }
+
+    /// Distinct feature indices used across all sub-models, sorted.
+    fn features(&self) -> Vec<usize> {
+        self.inner.model.features()
+    }
+
+    /// Predicted class code of every training sample.
+    fn predict_train(&self) -> Vec<usize> {
+        self.inner.model.predict(&self.inner.train_data)
+    }
+
+    /// Predicted class code of every test sample.
+    fn predict_test(&self) -> PyResult<Vec<usize>> {
+        match &self.inner.test_data {
+            Some(data) => Ok(self.inner.model.predict(data)),
+            None => Err(PyValueError::new_err("No test data available")),
+        }
+    }
+
+    /// True class codes of the training samples (-1 = unknown).
+    fn train_labels(&self) -> Vec<f64> {
+        self.inner.train_data.y.clone()
+    }
+
+    /// True class codes of the test samples (-1 = unknown).
+    fn test_labels(&self) -> PyResult<Vec<f64>> {
+        match &self.inner.test_data {
+            Some(data) => Ok(data.y.clone()),
+            None => Err(PyValueError::new_err("No test data available")),
+        }
+    }
+
+    /// Feature names of the training data.
+    fn feature_names(&self) -> Vec<String> {
+        self.inner.train_data.features.clone()
+    }
+
+    /// Sample names of the training data.
+    fn sample_names(&self) -> Vec<String> {
+        self.inner.train_data.samples.clone()
+    }
+
+    /// Sample names of the test data.
+    fn test_sample_names(&self) -> PyResult<Vec<String>> {
+        match &self.inner.test_data {
+            Some(data) => Ok(data.samples.clone()),
+            None => Err(PyValueError::new_err("No test data available")),
+        }
+    }
+
+    /// Total execution time in seconds.
+    fn execution_time(&self) -> f64 {
+        self.inner.execution_time
+    }
+
+    /// Formatted results (same output as the CLI).
+    fn display_results(&self) -> String {
+        self.inner.display_results()
+    }
+
+    /// Save the experiment as JSON.
+    fn save(&self, path: &str) -> PyResult<()> {
+        self.inner
+            .save_json(path)
+            .map_err(|e| PyValueError::new_err(format!("Could not save experiment: {}", e)))
+    }
+
+    /// Load an experiment saved with save().
+    #[staticmethod]
+    fn load(path: &str) -> PyResult<MulticlassExperiment> {
+        GMulticlassExperiment::load_json(path)
+            .map(|inner| MulticlassExperiment { inner })
+            .map_err(|e| PyValueError::new_err(format!("Could not load experiment: {}", e)))
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MulticlassExperiment(classes={}, strategy={:?}, aggregation={:?}, submodels={}, time={:.2}s)",
+            self.inner.model.classes.len(),
+            self.inner.model.strategy,
+            self.inner.model.aggregation,
+            self.inner.model.submodels.len(),
+            self.inner.execution_time
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Module-level functions
 // ---------------------------------------------------------------------------
 
@@ -865,9 +1096,40 @@ impl Experiment {
 ///     Experiment object containing all results.
 #[pyfunction]
 fn fit(param: &Param) -> PyResult<Experiment> {
+    if param.inner.general.is_multiclass() {
+        return Err(PyValueError::new_err(
+            "task=multiclass: use fit_multiclass(param) instead of fit(param).",
+        ));
+    }
     let running = Arc::new(AtomicBool::new(true));
     let inner = gpredomics::run(&param.inner, running);
     Ok(Experiment { inner })
+}
+
+/// Run a multiclass experiment (general.task = multiclass).
+///
+/// The K-class problem is split into binary problems (one-vs-one or one-vs-all,
+/// see the ``multiclass`` section of the parameters); the algorithm named in
+/// ``general.algo`` is run on each, and the best model of each is combined into
+/// one multiclass model.
+///
+/// Args:
+///     param: Param object with ``task`` set to ``multiclass``.
+///
+/// Returns:
+///     MulticlassExperiment object.
+#[pyfunction]
+fn fit_multiclass(param: &Param) -> PyResult<MulticlassExperiment> {
+    if !param.inner.general.is_multiclass() {
+        return Err(PyValueError::new_err(
+            "fit_multiclass needs general.task = multiclass (set it in the parameter file or \
+             with set_string(\"task\", \"multiclass\")).",
+        ));
+    }
+    gpredomics::param::validate_task(&param.inner).map_err(PyValueError::new_err)?;
+    let running = Arc::new(AtomicBool::new(true));
+    let inner = gpredomics::multiclass::run_multiclass(&param.inner, running);
+    Ok(MulticlassExperiment { inner })
 }
 
 /// Initialize the Rust logger so gpredomics progress output is visible.
@@ -1069,7 +1331,9 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Individual>()?;
     m.add_class::<Population>()?;
     m.add_class::<Experiment>()?;
+    m.add_class::<MulticlassExperiment>()?;
     m.add_function(wrap_pyfunction!(fit, m)?)?;
+    m.add_function(wrap_pyfunction!(fit_multiclass, m)?)?;
     m.add_function(wrap_pyfunction!(filter_features, m)?)?;
     m.add_function(wrap_pyfunction!(init_logger, m)?)?;
     Ok(())
